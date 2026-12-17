@@ -1,0 +1,50 @@
+name: Build security-patched DMG
+
+on:
+  push:
+    branches: [security-hardening]
+  workflow_dispatch:
+
+jobs:
+  dmg:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          sw_vers
+          xcodebuild -version
+
+      - name: Build Release (fails the job on any compile error)
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -project MakLock.xcodeproj \
+            -scheme MakLock \
+            -configuration Release \
+            -destination 'platform=macOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Ad-hoc sign and verify
+        run: |
+          APP="build/Build/Products/Release/MakLock.app"
+          codesign --force --deep --sign - "$APP"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          /usr/libexec/PlistBuddy -c "Print :SUEnableAutomaticChecks" "$APP/Contents/Info.plist"
+
+      - name: Package DMG
+        run: |
+          mkdir -p dmg
+          cp -R "build/Build/Products/Release/MakLock.app" dmg/
+          ln -s /Applications dmg/Applications
+          hdiutil create -volname "MakLock security patched" -srcfolder dmg -ov -format UDZO MakLock-1.0.1-security-patched.dmg
+          shasum -a 256 MakLock-1.0.1-security-patched.dmg | tee MakLock-1.0.1-security-patched.dmg.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MakLock-1.0.1-security-patched
+          path: |
+            MakLock-1.0.1-security-patched.dmg
+            MakLock-1.0.1-security-patched.dmg.sha256

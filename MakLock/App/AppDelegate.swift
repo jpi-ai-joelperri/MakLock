@@ -8,8 +8,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         menuBarController.setup()
 
-        // Initialize Sparkle auto-updater
-        UpdateService.shared.start()
+        // [WMLR security patch] Sparkle auto-update disabled: an upstream update
+        // would silently replace this patched build and remove the fixes.
 
         // Request notification permission (for Watch unlock notifications)
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
@@ -18,9 +18,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         OnboardingWindowController.shared.showIfNeeded()
 
         // Initialize safety manager and wire up panic key
+        // [WMLR security patch] Upstream dismissed every overlay with no authentication,
+        // so anyone who knew the key combo got in. Now it requires Touch ID or the
+        // macOS login password (the owner can still never be locked out).
         SafetyManager.shared.onPanicKeyPressed = { [weak self] in
-            OverlayWindowService.shared.dismissAll()
-            self?.menuBarController.iconState = .idle
+            guard OverlayWindowService.shared.isShowing else { return }
+            AuthenticationService.shared.cancelAuthentication()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                OverlayWindowService.shared.setTouchIDMode(true)
+                AuthenticationService.shared.authenticateWithSystemFallback(
+                    reason: "Emergency unlock of MakLock"
+                ) { result in
+                    if case .success = result {
+                        OverlayWindowService.shared.dismissAll()
+                        self?.menuBarController.iconState = .idle
+                    } else {
+                        OverlayWindowService.shared.setTouchIDMode(false)
+                        NSLog("[MakLock Safety] Panic key used without valid authentication — ignored")
+                    }
+                }
+            }
         }
 
         // Initialize settings window controller (listens for openSettings notification)
@@ -157,7 +174,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
             // Dismiss overlay if it's showing for this app
             if OverlayWindowService.shared.currentBundleIdentifier == app.bundleIdentifier {
-                OverlayWindowService.shared.dismissAll()
+                // [WMLR security patch] never mark as authenticated on this path
+                OverlayWindowService.shared.abortWithoutUnlock(reason: "auto-close on wake")
             }
 
             if let running = NSWorkspace.shared.runningApplications.first(where: {

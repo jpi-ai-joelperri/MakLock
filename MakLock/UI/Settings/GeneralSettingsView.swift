@@ -76,9 +76,10 @@ struct GeneralSettingsView: View {
             }
 
             Section {
-                Button("Check for Updates…") {
-                    UpdateService.shared.updater.checkForUpdates()
-                }
+                // [WMLR security patch] updates disabled so the patch can't be overwritten
+                Text("Automatic updates are off in this security-patched build.")
+                    .font(MakLockTypography.caption)
+                    .foregroundColor(MakLockColors.textSecondary)
 
                 HStack(spacing: 8) {
                     Text("MakLock \(version) (\(build))  ·  Made by Maciej Dutkiewicz")
