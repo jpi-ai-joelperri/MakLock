@@ -9,6 +9,10 @@ final class OverlayWindowService {
     private var timeoutTimer: Timer?
     private var currentApp: ProtectedApp?
 
+    // [WMLR security patch] Lock enforcement while an overlay is showing.
+    private var enforcementTimer: Timer?
+    private var activationObserver: NSObjectProtocol?
+
     /// Callback when overlay is dismissed after successful authentication.
     /// Passes the name of the unlocked app.
     var onUnlocked: ((String) -> Void)?
@@ -30,12 +34,14 @@ final class OverlayWindowService {
 
         currentApp = app
 
-        // Don't hide the protected app — the overlay blur covers its content,
-        // and hiding it causes macOS to reassign app focus, which interferes
-        // with the system Touch ID dialog.
-
+        // [WMLR security patch] The upstream build left the protected app visible
+        // and ACTIVE underneath the blur, so keystrokes went to it, clicks passed
+        // through during Touch ID, and Mission Control could expose its windows.
+        // We now hide the protected app for as long as the overlay is up and keep
+        // re-hiding it (and re-asserting the overlay) until real authentication.
         createOverlayWindows(for: app)
         startTimeoutTimer()
+        startEnforcement(for: app.bundleIdentifier)
 
         NSLog("[MakLock] Overlay shown for: %@", app.name)
     }
@@ -43,6 +49,7 @@ final class OverlayWindowService {
     /// Hide all overlay windows.
     func hide() {
         stopTimeoutTimer()
+        stopEnforcement()
 
         // Cancel any in-progress Touch ID evaluation
         AuthenticationService.shared.cancelAuthentication()
@@ -68,9 +75,32 @@ final class OverlayWindowService {
         NSLog("[MakLock] Overlay dismissed")
     }
 
-    /// Dismiss all overlays (used by panic key).
+    /// Dismiss all overlays (used by panic key — now gated by authentication in AppDelegate).
     func dismissAll() {
         hide()
+    }
+
+    /// [WMLR security patch] Remove the overlay WITHOUT granting access.
+    /// The protected app is force-quit and its session stays unauthenticated,
+    /// so nothing behind the lock is ever exposed. Used by the safety timeout
+    /// (upstream used hide(), which marked the app as authenticated).
+    func abortWithoutUnlock(reason: String) {
+        stopTimeoutTimer()
+        stopEnforcement()
+        AuthenticationService.shared.cancelAuthentication()
+
+        let bundleID = currentApp?.bundleIdentifier
+        overlayWindows.forEach { $0.close() }
+        overlayWindows.removeAll()
+        currentApp = nil
+
+        if let bundleID {
+            for app in NSWorkspace.shared.runningApplications where app.bundleIdentifier == bundleID {
+                app.forceTerminate()
+            }
+            AppMonitorService.shared.clearAuthentication(for: bundleID)
+        }
+        NSLog("[MakLock] Overlay aborted without unlock (%@) — protected app closed", reason)
     }
 
     /// Whether an overlay is currently displayed.
@@ -182,6 +212,7 @@ final class OverlayWindowService {
             NSLog("[MakLock] App not running, skipping activation: %@", bundleIdentifier)
             return
         }
+        app.unhide()
         app.activate()
         NSLog("[MakLock] Activated app: %@", bundleIdentifier)
     }
@@ -194,8 +225,8 @@ final class OverlayWindowService {
             : SafetyManager.overlayTimeout
 
         timeoutTimer = Timer.scheduledTimer(withTimeInterval: timeout, repeats: false) { [weak self] _ in
-            NSLog("[MakLock Safety] Overlay timeout reached (%.0fs) — auto-dismissing", timeout)
-            self?.hide()
+            NSLog("[MakLock Safety] Overlay timeout reached (%.0fs) — closing app WITHOUT unlock", timeout)
+            self?.abortWithoutUnlock(reason: "timeout")
         }
     }
 
@@ -204,4 +235,58 @@ final class OverlayWindowService {
         timeoutTimer = nil
     }
 
+    // MARK: - [WMLR security patch] Lock Enforcement
+
+    private func startEnforcement(for bundleID: String) {
+        stopEnforcement()
+        hideProtectedApp(bundleID)
+
+        // Cmd+Tab, Dock clicks, Mission Control / App Exposé selections all
+        // re-activate (and un-hide) the app — hide it again immediately.
+        activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  app.bundleIdentifier == bundleID else { return }
+            self?.hideProtectedApp(bundleID)
+            self?.reassertOverlays()
+        }
+
+        // Watchdog: anything that slips past the notification is caught within 0.25 s.
+        enforcementTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            self?.hideProtectedApp(bundleID)
+            self?.reassertOverlays()
+        }
+    }
+
+    private func stopEnforcement() {
+        enforcementTimer?.invalidate()
+        enforcementTimer = nil
+        if let activationObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(activationObserver)
+        }
+        activationObserver = nil
+    }
+
+    private func hideProtectedApp(_ bundleID: String) {
+        for app in NSWorkspace.shared.runningApplications
+        where app.bundleIdentifier == bundleID && !app.isHidden {
+            app.hide()
+        }
+    }
+
+    /// Keep every overlay panel on screen, full-size, and in front.
+    private func reassertOverlays() {
+        let screens = NSScreen.screens
+        for (index, window) in overlayWindows.enumerated() {
+            if index < screens.count, window.frame != screens[index].frame {
+                window.setFrame(screens[index].frame, display: true)
+            }
+            if !window.isVisible {
+                window.orderFrontRegardless()
+            }
+        }
+    }
 }

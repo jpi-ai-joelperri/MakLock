@@ -5,9 +5,9 @@ import AppKit
 /// Manages safety mechanisms to prevent the user from getting locked out.
 ///
 /// Safety features:
-/// - Panic key (Cmd+Option+Shift+Control+U) dismisses all overlays instantly
+/// - Panic key (Cmd+Option+Shift+Control+U) dismisses all overlays — [WMLR patch] only after Touch ID / Mac password
 /// - System blacklist prevents locking Terminal, Xcode, and other dev tools
-/// - Overlay timeout (60s) auto-dismisses stuck overlays
+/// - Overlay timeout (120s) — [WMLR patch] closes the protected app instead of unlocking it
 /// - Dev mode (DEBUG only) adds Skip button and 10s auto-dismiss
 final class SafetyManager {
     static let shared = SafetyManager()
@@ -25,7 +25,7 @@ final class SafetyManager {
     }
 
     /// Maximum overlay display time before auto-dismiss (seconds).
-    static let overlayTimeout: TimeInterval = 60
+    static let overlayTimeout: TimeInterval = 120
 
     /// Dev mode auto-dismiss time (seconds).
     static let devModeTimeout: TimeInterval = 25
